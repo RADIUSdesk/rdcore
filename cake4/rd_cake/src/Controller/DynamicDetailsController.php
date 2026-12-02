@@ -1731,13 +1731,15 @@ class DynamicDetailsController extends AppController{
         
     }
 
-    private function processDynamicData($q_r){
-    
-        $items          = [];
-        $social_enable  = false;
-        
-        //---DIRECT QUERY RESULTS---
-        if($q_r->dynamic_photos){
+	    private function processDynamicData($q_r){
+	    
+	        $items          = [];
+	        $social_enable  = false;
+	        $sl_items       = [];
+	        $icon_file_name = null;
+	        
+	        //---DIRECT QUERY RESULTS---
+	        if($q_r->dynamic_photos){
             $c = 0;
             foreach($q_r->dynamic_photos as $i){
             

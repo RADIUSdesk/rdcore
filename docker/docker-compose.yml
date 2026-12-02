@@ -1,8 +1,8 @@
 services:
   radiusdesk:
     build:
-      context: ./
-      dockerfile: Dockerfile-build-radiusdesk
+      context: ../
+      dockerfile: docker/Dockerfile-build-radiusdesk
       args:
         radiusdesk_volume: ${RADIUSDESK_VOLUME}
     container_name: radiusdesk
@@ -12,9 +12,15 @@ services:
       - "PHP.cgi.fix_pathinfo=1"
       - "PHP_SELF=/index.php"
       - "PHP_INI_SCAN_DIR=:/p/sqlite3"
+      - "RADIUSDESK_DB_HOST=${RADIUSDESK_DB_HOST:-rdmariadb}"
+      - "RADIUSDESK_DB_PORT=3306"
+      - "RADIUSDESK_DB_NAME=${RADIUSDESK_DB_NAME:-rd}"
+      - "RADIUSDESK_DB_USER=rd"
+      - "RADIUSDESK_DB_PASSWORD=${RADIUSDESK_DB_PASSWORD:?RADIUSDESK_DB_PASSWORD must be set}"
     restart: always
     depends_on:
-      - "rdmariadb"
+      rdprepare:
+        condition: service_completed_successfully
 
     ports:
       - "80:80"
@@ -27,15 +33,47 @@ services:
 
     restart: always
     environment:
-      - "ALLOW_EMPTY_PASSWORD=yes"
       - "MARIADB_USER=rd"
-      - "MARIADB_DATABASE=rd"
-      - "MARDIADB_PASSWORD=rd"
+      - "MARIADB_DATABASE=${RADIUSDESK_DB_NAME:-rd}"
+      - "MARIADB_PASSWORD=${RADIUSDESK_DB_PASSWORD:?RADIUSDESK_DB_PASSWORD must be set}"
+      - "MARIADB_ROOT_PASSWORD=${RADIUSDESK_DB_ROOT_PASSWORD:?RADIUSDESK_DB_ROOT_PASSWORD must be set}"
 
     volumes:
       - ${RADIUSDESK_VOLUME}/db_conf/my_custom.cnf:/opt/bitnami/mariadb/conf/my_custom.cnf:ro
       - rd_data:/bitnami/mariadb
-      - ${RADIUSDESK_VOLUME}/db_startup:/tmp
+      - ${RADIUSDESK_VOLUME}/db_startup:/tmp:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mariadb-admin ping -h 127.0.0.1 -uroot -p$$MARIADB_ROOT_PASSWORD --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  rdprepare:
+    container_name: radiusdesk-dbprepare
+    image: docker.io/bitnami/mariadb:latest
+    user: "0:0"
+    restart: "no"
+    depends_on:
+      rdmariadb:
+        condition: service_healthy
+    environment:
+      - "RADIUSDESK_DB_HOST=${RADIUSDESK_DB_HOST:-rdmariadb}"
+      - "RADIUSDESK_DB_PORT=3306"
+      - "RADIUSDESK_DB_NAME=${RADIUSDESK_DB_NAME:-rd}"
+      - "RADIUSDESK_DB_ROOT_USER=root"
+      - "RADIUSDESK_DB_ROOT_PASSWORD=${RADIUSDESK_DB_ROOT_PASSWORD:?RADIUSDESK_DB_ROOT_PASSWORD must be set}"
+      - "RADIUSDESK_OPTIONAL_FEATURES=${RADIUSDESK_OPTIONAL_FEATURES:-}"
+      - "RADIUSDESK_ENABLE_SHARDING=${RADIUSDESK_ENABLE_SHARDING:-false}"
+      - "RADIUSDESK_DB_READY_ATTEMPTS=${RADIUSDESK_DB_READY_ATTEMPTS:-60}"
+      - "RADIUSDESK_DB_READY_INTERVAL_SECONDS=${RADIUSDESK_DB_READY_INTERVAL_SECONDS:-2}"
+      - "RADIUSDESK_DB_CONNECT_TIMEOUT_SECONDS=${RADIUSDESK_DB_CONNECT_TIMEOUT_SECONDS:-5}"
+      - "RADIUSDESK_MIGRATION_INPUT_SHA256=${RADIUSDESK_MIGRATION_INPUT_SHA256:?RADIUSDESK_MIGRATION_INPUT_SHA256 must be set}"
+    volumes:
+      - ${RADIUSDESK_VOLUME}/db_startup:/tmp:ro
+    entrypoint: ["/bin/bash", "/tmp/startup.sh"]
+    labels:
+      com.radiusdesk.migration-input-sha256: "${RADIUSDESK_MIGRATION_INPUT_SHA256:?RADIUSDESK_MIGRATION_INPUT_SHA256 must be set}"
 
 volumes:
   rd_data:

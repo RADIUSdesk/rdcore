@@ -1,0 +1,404 @@
+name: CI (Docker)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+jobs:
+  docker-compose-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    env:
+      RADIUSDESK_VOLUME: ${{ github.workspace }}/.ci/radiusdesk
+      RADIUSDESK_NETWORK: radiusdesk-ci
+      # Runtime PHP/FreeRADIUS credential refactoring is outside Finding 12.
+      RADIUSDESK_DB_PASSWORD: rd
+      RADIUSDESK_DB_ROOT_PASSWORD: ci-root-password
+      RADIUSDESK_OPTIONAL_FEATURES: ""
+      RADIUSDESK_ENABLE_SHARDING: "false"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare least-privilege bootstrap files
+        shell: bash
+        run: |
+          set -euo pipefail
+          install -d -m 0750 \
+            "${RADIUSDESK_VOLUME}/db_startup/migrations/required" \
+            "${RADIUSDESK_VOLUME}/db_startup/migrations/optional" \
+            "${RADIUSDESK_VOLUME}/db_startup/migrations/sharding" \
+            "${RADIUSDESK_VOLUME}/db_conf"
+          install -m 0640 cake4/rd_cake/setup/db/rd.sql "${RADIUSDESK_VOLUME}/db_startup/migrations/rd.sql"
+          install -m 0640 cake4/rd_cake/setup/db/8.*.sql "${RADIUSDESK_VOLUME}/db_startup/migrations/required/"
+          install -m 0640 cake4/rd_cake/setup/db/optional/*.sql "${RADIUSDESK_VOLUME}/db_startup/migrations/optional/"
+          install -m 0640 cake4/rd_cake/setup/db/mysql_sharding/*.sql "${RADIUSDESK_VOLUME}/db_startup/migrations/sharding/"
+          install -m 0640 docker/migrations.manifest "${RADIUSDESK_VOLUME}/db_startup/migrations/manifest"
+          install -m 0750 docker/startup.sh "${RADIUSDESK_VOLUME}/db_startup/startup.sh"
+          install -m 0640 docker/my_custom.cnf "${RADIUSDESK_VOLUME}/db_conf/my_custom.cnf"
+
+          migration_input_sha256="$(
+            cd "${RADIUSDESK_VOLUME}/db_startup/migrations"
+            find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}'
+          )"
+          echo "RADIUSDESK_MIGRATION_INPUT_SHA256=${migration_input_sha256}" >> "${GITHUB_ENV}"
+
+          docker network create --attachable -d bridge "${RADIUSDESK_NETWORK}" >/dev/null 2>&1 || true
+
+      - name: Fresh database initialization and idempotent replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd docker
+          docker compose up -d --wait rdmariadb
+          docker compose run --rm rdprepare
+          first_count="$(docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N rd -e "SELECT COUNT(*) FROM schema_migrations WHERE status='APPLIED'")"
+          docker compose run --rm rdprepare
+          second_count="$(docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N rd -e "SELECT COUNT(*) FROM schema_migrations WHERE status='APPLIED'")"
+          test "${first_count}" -gt 1
+          test "${first_count}" = "${second_count}"
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N rd -e \
+            "SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema='rd' AND trigger_name IN ('manage_user_stats_after_insert','manage_user_stats_after_update');
+             SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='rd' AND column_name='last_contact' AND table_name IN ('permanent_users','vouchers','devices');
+             SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='rd' AND column_name='collect_network_stats' AND table_name IN ('ap_profile_exits','mesh_exits');" \
+            | diff -u <(printf '2\n3\n2\n') -
+
+      - name: Base-included migration effects match rd.sql
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -e \
+            "CREATE DATABASE baseline_audit_ci"
+          docker exec -i radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" baseline_audit_ci \
+            < cake4/rd_cake/setup/db/rd.sql
+          docker exec radiusdesk-mariadb mariadb-dump -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" \
+            --skip-comments --compact --no-data baseline_audit_ci > /tmp/baseline-before.schema
+          docker exec radiusdesk-mariadb mariadb-dump -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" \
+            --skip-comments --compact --no-create-info baseline_audit_ci > /tmp/baseline-before.data
+          while IFS='|' read -r scope feature included path verifier; do
+            [[ -z "${scope}" || "${scope}" == \#* || "${included}" != 1 ]] && continue
+            docker exec -i radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" baseline_audit_ci \
+              < "cake4/rd_cake/setup/db/$(basename "${path}")"
+          done < docker/migrations.manifest
+          docker exec radiusdesk-mariadb mariadb-dump -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" \
+            --skip-comments --compact --no-data baseline_audit_ci > /tmp/baseline-after.schema
+          docker exec radiusdesk-mariadb mariadb-dump -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" \
+            --skip-comments --compact --no-create-info baseline_audit_ci > /tmp/baseline-after.data
+          cmp /tmp/baseline-before.schema /tmp/baseline-after.schema
+          cmp /tmp/baseline-before.data /tmp/baseline-after.data
+
+      - name: Reconcile previously misclassified 8.103 history
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" rd -e \
+            "ALTER TABLE permanent_users DROP COLUMN last_contact;
+             ALTER TABLE vouchers DROP COLUMN last_contact;
+             ALTER TABLE devices DROP COLUMN last_contact;
+             CREATE TABLE ci_8103_preserve(id INT PRIMARY KEY); INSERT INTO ci_8103_preserve VALUES(1);"
+          before_count="$(docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N rd -e "SELECT COUNT(*) FROM schema_migrations")"
+          cd docker
+          docker compose run --rm rdprepare
+          after_count="$(docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N rd -e "SELECT COUNT(*) FROM schema_migrations")"
+          test "${before_count}" = "${after_count}"
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N rd -e \
+            "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='rd' AND column_name='last_contact' AND table_name IN ('permanent_users','vouchers','devices');
+             SELECT COUNT(*) FROM ci_8103_preserve;" | diff -u <(printf '3\n1\n') -
+
+      - name: Application shutdown failure blocks migration
+        shell: bash
+        run: |
+          set -euo pipefail
+          fake_bin="${RUNNER_TEMP}/radiusdesk-fake-bin"
+          fake_volume="${RUNNER_TEMP}/radiusdesk-stop-failure"
+          mkdir -p "${fake_bin}" "${fake_volume}"
+          cat > "${fake_bin}/docker" <<'EOF'
+          #!/usr/bin/env bash
+          if [[ "$1 $2 $3" == "compose stop radiusdesk" ]]; then exit 42; fi
+          if [[ "$*" == *"rdprepare"* ]]; then touch "${RUNNER_TEMP}/unexpected-rdprepare"; fi
+          exit 0
+          EOF
+          chmod 0755 "${fake_bin}/docker"
+          if (cd docker && PATH="${fake_bin}:${PATH}" \
+              RADIUSDESK_VOLUME="${fake_volume}" RADIUSDESK_NETWORK=stop-failure \
+              RADIUSDESK_DB_PASSWORD=rd RADIUSDESK_DB_ROOT_PASSWORD=test-root \
+              ./local_build.sh); then
+            echo "local_build accepted an application stop failure" >&2
+            exit 1
+          fi
+          test ! -e "${RUNNER_TEMP}/unexpected-rdprepare"
+
+      - name: Existing volume survives database container recreation
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" rd -e "CREATE TABLE ci_persistence_marker(id INT PRIMARY KEY); INSERT INTO ci_persistence_marker VALUES (1);"
+          cd docker
+          docker compose rm -sf rdmariadb
+          docker compose up -d --wait rdmariadb
+          docker compose run --rm rdprepare
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N rd -e "SELECT COUNT(*) FROM ci_persistence_marker" | grep -qx 1
+
+      - name: Migration safety, feature gating and locking
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd docker
+
+          # Optional and sharding migrations remain disabled by default.
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N rd -e \
+            "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='rd' AND column_name='client_id' AND table_name IN ('aps','nodes','permanent_users')" | grep -qx 0
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N rd -e \
+            "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='rd' AND column_name='group_id' AND table_name='radacct'" | grep -qx 0
+
+          # Two runners serialize through the same session-held advisory lock.
+          docker compose run --rm rdprepare > /tmp/prepare-one.log & first_pid=$!
+          docker compose run --rm rdprepare > /tmp/prepare-two.log & second_pid=$!
+          wait "${first_pid}"
+          wait "${second_pid}"
+
+          # A crash/partial outcome represented by APPLYING fails closed.
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" rd -e \
+            "INSERT INTO schema_migrations VALUES ('ci:uncertain',REPEAT('0',64),'APPLYING',UTC_TIMESTAMP(6),NULL,NULL)"
+          if docker compose run --rm rdprepare; then
+            echo "Migration runner accepted an uncertain history row" >&2
+            exit 1
+          fi
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" rd -e \
+            "DELETE FROM schema_migrations WHERE migration_name='ci:uncertain'"
+
+          # Explicit feature enablement applies once; a later checksum change is rejected.
+          RADIUSDESK_OPTIONAL_FEATURES=client_id_columns docker compose run --rm rdprepare
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N rd -e \
+            "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='rd' AND column_name='client_id' AND table_name IN ('aps','nodes','permanent_users')" | grep -qx 3
+          printf '\n-- CI checksum mismatch\n' >> "${RADIUSDESK_VOLUME}/db_startup/migrations/optional/2.001_add_client_id_columns.sql"
+          if RADIUSDESK_OPTIONAL_FEATURES=client_id_columns docker compose run --rm rdprepare; then
+            echo "rdprepare reused a stale migration input fingerprint" >&2
+            exit 1
+          fi
+          modified_fingerprint="$(cd "${RADIUSDESK_VOLUME}/db_startup/migrations" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')"
+          if RADIUSDESK_MIGRATION_INPUT_SHA256="${modified_fingerprint}" RADIUSDESK_OPTIONAL_FEATURES=client_id_columns docker compose run --rm rdprepare; then
+            echo "Migration runner accepted a modified applied migration" >&2
+            exit 1
+          fi
+          install -m 0640 ../cake4/rd_cake/setup/db/optional/2.001_add_client_id_columns.sql \
+            "${RADIUSDESK_VOLUME}/db_startup/migrations/optional/2.001_add_client_id_columns.sql"
+
+      - name: Legacy database without history refuses unsafe baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -e \
+            "CREATE DATABASE legacy_ci; CREATE TABLE legacy_ci.existing_subscriber(id INT PRIMARY KEY); INSERT INTO legacy_ci.existing_subscriber VALUES (1);"
+          cd docker
+          if RADIUSDESK_DB_NAME=legacy_ci docker compose run --rm rdprepare; then
+            echo "Migration runner accepted an unverified legacy database" >&2
+            exit 1
+          fi
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N legacy_ci -e \
+            "SELECT COUNT(*) FROM existing_subscriber" | grep -qx 1
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N information_schema -e \
+            "SELECT COUNT(*) FROM tables WHERE table_schema='legacy_ci' AND table_name='schema_migrations'" | grep -qx 0
+
+      - name: Credentials, readiness, and partial-failure safety
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd docker
+
+          if RADIUSDESK_DB_ROOT_PASSWORD=incorrect \
+             RADIUSDESK_DB_READY_ATTEMPTS=2 RADIUSDESK_DB_READY_INTERVAL_SECONDS=1 \
+             RADIUSDESK_DB_CONNECT_TIMEOUT_SECONDS=1 docker compose run --rm rdprepare; then
+            echo "Migration runner accepted invalid credentials" >&2
+            exit 1
+          fi
+
+          if RADIUSDESK_DB_HOST=192.0.2.1 \
+             RADIUSDESK_DB_READY_ATTEMPTS=2 RADIUSDESK_DB_READY_INTERVAL_SECONDS=1 \
+             RADIUSDESK_DB_CONNECT_TIMEOUT_SECONDS=1 docker compose run --rm rdprepare; then
+            echo "Migration runner did not fail when MariaDB was unavailable" >&2
+            exit 1
+          fi
+
+          # Simulate DDL completing while history remains uncertain. Automatic replay must stop.
+          checksum="$(sha256sum "${RADIUSDESK_VOLUME}/db_startup/migrations/sharding/9.003_add_radstats.sql" | awk '{print $1}')"
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" rd \
+            < "${RADIUSDESK_VOLUME}/db_startup/migrations/sharding/9.003_add_radstats.sql"
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" rd -e \
+            "INSERT INTO schema_migrations VALUES ('sharding:9.003_add_radstats.sql','${checksum}','APPLYING',UTC_TIMESTAMP(6),NULL,NULL)"
+          if RADIUSDESK_ENABLE_SHARDING=true docker compose run --rm rdprepare; then
+            echo "Migration runner replayed an uncertain migration" >&2
+            exit 1
+          fi
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" rd -e \
+            "DELETE FROM schema_migrations WHERE migration_name='sharding:9.003_add_radstats.sql'"
+
+          # Unknown history is rejected even when its status looks successful.
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" rd -e \
+            "INSERT INTO schema_migrations VALUES ('unknown:removed.sql',REPEAT('0',64),'APPLIED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),NULL)"
+          if docker compose run --rm rdprepare; then
+            echo "Migration runner accepted unknown history" >&2
+            exit 1
+          fi
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" rd -e \
+            "DELETE FROM schema_migrations WHERE migration_name='unknown:removed.sql'"
+
+          # Kill the lock-owning session after DDL commits but before completion.
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -e \
+            "CREATE DATABASE lock_loss_ci"
+          RADIUSDESK_DB_NAME=lock_loss_ci docker compose run --rm rdprepare
+          cp "${RADIUSDESK_VOLUME}/db_startup/migrations/optional/2.001_add_client_id_columns.sql" /tmp/lock-loss.sql.saved
+          printf '\nDO SLEEP(30);\n' >> "${RADIUSDESK_VOLUME}/db_startup/migrations/optional/2.001_add_client_id_columns.sql"
+          lock_fingerprint="$(cd "${RADIUSDESK_VOLUME}/db_startup/migrations" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')"
+          RADIUSDESK_MIGRATION_INPUT_SHA256="${lock_fingerprint}" RADIUSDESK_DB_NAME=lock_loss_ci \
+            RADIUSDESK_OPTIONAL_FEATURES=client_id_columns docker compose run --rm rdprepare \
+            >/tmp/lock-loss-runner.log 2>&1 & runner_pid=$!
+          for _ in {1..30}; do
+            state="$(docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N lock_loss_ci -e \
+              "SELECT status FROM schema_migrations WHERE migration_name='optional:2.001_add_client_id_columns.sql'")"
+            [[ "${state}" == APPLYING ]] && break
+            sleep 1
+          done
+          test "${state}" = APPLYING
+          lock_owner="$(docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N -e \
+            "SELECT IS_USED_LOCK('radiusdesk_schema_migrations')")"
+          test -n "${lock_owner}"
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -e "KILL ${lock_owner}"
+          if wait "${runner_pid}"; then
+            echo "Migration runner succeeded after losing its advisory lock" >&2
+            exit 1
+          fi
+          install -m 0640 /tmp/lock-loss.sql.saved \
+            "${RADIUSDESK_VOLUME}/db_startup/migrations/optional/2.001_add_client_id_columns.sql"
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N lock_loss_ci -e \
+            "SELECT status FROM schema_migrations WHERE migration_name='optional:2.001_add_client_id_columns.sql'" | grep -qx APPLYING
+          if RADIUSDESK_DB_NAME=lock_loss_ci RADIUSDESK_OPTIONAL_FEATURES=client_id_columns docker compose run --rm rdprepare; then
+            echo "Uncertain lock-loss migration was replayed" >&2
+            exit 1
+          fi
+
+          # An interrupted/partial base import leaves durable FAILED state and is never reimported blindly.
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -e \
+            "CREATE DATABASE partial_base_ci"
+          cp "${RADIUSDESK_VOLUME}/db_startup/migrations/rd.sql" /tmp/rd.sql.saved
+          printf '\nTHIS IS INTENTIONALLY INVALID SQL;\n' >> "${RADIUSDESK_VOLUME}/db_startup/migrations/rd.sql"
+          modified_fingerprint="$(cd "${RADIUSDESK_VOLUME}/db_startup/migrations" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')"
+          if RADIUSDESK_MIGRATION_INPUT_SHA256="${modified_fingerprint}" RADIUSDESK_DB_NAME=partial_base_ci docker compose run --rm rdprepare; then
+            echo "Partial base import unexpectedly succeeded" >&2
+            exit 1
+          fi
+          install -m 0640 /tmp/rd.sql.saved "${RADIUSDESK_VOLUME}/db_startup/migrations/rd.sql"
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N partial_base_ci -e \
+            "SELECT status FROM schema_migrations WHERE migration_name='base:rd.sql'" | grep -Eq '^(APPLYING|FAILED)$'
+          if RADIUSDESK_DB_NAME=partial_base_ci docker compose run --rm rdprepare; then
+            echo "Partial base import was replayed without recovery" >&2
+            exit 1
+          fi
+
+          # A partially applied optional migration also records FAILED and blocks unsafe replay.
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -e \
+            "CREATE DATABASE partial_migration_ci"
+          RADIUSDESK_DB_NAME=partial_migration_ci docker compose run --rm rdprepare
+          cp "${RADIUSDESK_VOLUME}/db_startup/migrations/optional/2.001_add_client_id_columns.sql" /tmp/optional.sql.saved
+          printf '\nTHIS IS INTENTIONALLY INVALID SQL;\n' >> \
+            "${RADIUSDESK_VOLUME}/db_startup/migrations/optional/2.001_add_client_id_columns.sql"
+          modified_fingerprint="$(cd "${RADIUSDESK_VOLUME}/db_startup/migrations" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')"
+          if RADIUSDESK_MIGRATION_INPUT_SHA256="${modified_fingerprint}" RADIUSDESK_DB_NAME=partial_migration_ci RADIUSDESK_OPTIONAL_FEATURES=client_id_columns \
+             docker compose run --rm rdprepare; then
+            echo "Partial optional migration unexpectedly succeeded" >&2
+            exit 1
+          fi
+          install -m 0640 /tmp/optional.sql.saved \
+            "${RADIUSDESK_VOLUME}/db_startup/migrations/optional/2.001_add_client_id_columns.sql"
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -N partial_migration_ci -e \
+            "SELECT status FROM schema_migrations WHERE migration_name='optional:2.001_add_client_id_columns.sql'" | grep -Eq '^(APPLYING|FAILED)$'
+          if RADIUSDESK_DB_NAME=partial_migration_ci RADIUSDESK_OPTIONAL_FEATURES=client_id_columns \
+             docker compose run --rm rdprepare; then
+            echo "Failed optional migration was replayed without recovery" >&2
+            exit 1
+          fi
+
+      - name: Build and start radiusdesk (docker-compose.yml)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd docker
+          docker compose build radiusdesk
+          docker compose up -d --wait radiusdesk
+
+      - name: Verify services and FreeRADIUS config
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Supervisor status:"
+          docker exec radiusdesk supervisorctl status
+
+          status_out="$(docker exec radiusdesk supervisorctl status)"
+          echo "${status_out}" | grep -q "nginx"
+          echo "${status_out}" | grep -q "php-fpm"
+          echo "${status_out}" | grep -q "init_and_freeradius"
+
+          echo "Validate FreeRADIUS config:"
+          docker exec radiusdesk freeradius -XC
+
+          echo "Verify key RadiusDesk tables exist:"
+          docker exec radiusdesk-mariadb mariadb -uroot -p"${RADIUSDESK_DB_ROOT_PASSWORD}" -e "
+          SELECT table_name FROM information_schema.tables
+          WHERE table_schema='rd'
+          AND table_name IN (
+            'dynamic_clients',
+            'dynamic_client_settings',
+            'permanent_users',
+            'realm_ssids',
+            'realm_pmks',
+            'radpostauth'
+          )
+          ORDER BY table_name;
+          " | tee /tmp/rd_tables.txt
+          grep -q "dynamic_clients" /tmp/rd_tables.txt
+
+      - name: Install RADIUS test tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker exec radiusdesk bash -lc 'command -v radclient >/dev/null 2>&1 || (apt-get update && apt-get install -y freeradius-utils)'
+
+      - name: RADIUS smoke test (auth)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker exec radiusdesk bash -lc 'cat > /tmp/auth.req <<'"'"'EOF'"'"'
+          User-Name = "dev@dev"
+          User-Password = "testing123"
+          NAS-IP-Address = 127.0.0.1
+          Message-Authenticator = 0x00
+          EOF'
+          docker exec radiusdesk bash -lc 'timeout 15 radclient -x 127.0.0.1:1812 auth testing123 < /tmp/auth.req | tee /tmp/auth.out'
+          docker exec radiusdesk bash -lc 'grep -E "Received Access-Accept" /tmp/auth.out'
+
+      - name: RADIUS smoke test (accounting)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker exec radiusdesk bash -lc 'cat > /tmp/acct.req <<'"'"'EOF'"'"'
+          User-Name = "test"
+          Acct-Status-Type = Start
+          NAS-IP-Address = 127.0.0.1
+          Message-Authenticator = 0x00
+          EOF'
+          docker exec radiusdesk bash -lc 'timeout 15 radclient -x 127.0.0.1:1813 acct testing123 < /tmp/acct.req | tee /tmp/acct.out'
+          docker exec radiusdesk bash -lc 'grep -E "Received Accounting-Response" /tmp/acct.out'
+
+      - name: Dump logs on failure
+        if: failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker ps -a || true
+          docker logs --tail=300 radiusdesk || true
+          docker logs --tail=300 radiusdesk-mariadb || true

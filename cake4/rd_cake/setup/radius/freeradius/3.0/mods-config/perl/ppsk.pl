@@ -51,6 +51,7 @@ use vars qw(
     $stmt_realm_id 
     $stmt_ssid_id 
     $stmt_pmk_list
+    $stmt_dynamic_defaults
     $stmt_password
 );
 
@@ -89,7 +90,7 @@ use constant    RAD_LOG_ERROR=>  4;
 #___ RADIUSdesk _______
 sub read_conf {
    $conf{'db_name'}     = "rd";
-   $conf{'db_host'}     = "127.0.0.1";
+   $conf{'db_host'}     = "rdmariadb";
    $conf{'db_user'}     = "rd";
    $conf{'db_passwd'}   = "rd";
    #$conf{'db_socket'}   = "/run/mysqld/mysqld.sock";
@@ -101,7 +102,7 @@ sub _dsn {
     if ($conf{'db_host'} && $conf{'db_host'} eq 'localhost' && $conf{'db_socket'}) {
         return "DBI:mysql:database=$conf{'db_name'};mysql_socket=$conf{'db_socket'}";
     }
-    my $host = $conf{'db_host'} // '127.0.0.1';
+    my $host = $conf{'db_host'} // 'rdmariadb';
     my $port = $conf{'db_port'} // 3306;
     return "DBI:mysql:database=$conf{'db_name'};host=$host;port=$port";
 }
@@ -159,11 +160,35 @@ sub _prepare_statements {
         SELECT id FROM realm_ssids WHERE name=? AND realm_id=?
     });
      
-     $stmt_pmk_list  = $dbh->prepare(q{
-        SELECT permanent_users.username,permanent_users.session_limit,active,realm_vlans.vlan,realm_pmks.pmk,realm_pmks.ppsk from permanent_users 
-        LEFT JOIN realm_vlans ON realm_vlans.id=permanent_users.realm_vlan_id 
-        INNER JOIN realm_pmks ON realm_pmks.ppsk=permanent_users.ppsk AND realm_pmks.realm_ssid_id=? 
-        WHERE permanent_users.realm_id=?;
+    $stmt_pmk_list  = $dbh->prepare(q{
+        SELECT
+            permanent_users.id,
+            permanent_users.username,
+            permanent_users.session_limit,
+            permanent_users.active,
+            realm_vlans.vlan,
+            realm_pmks.pmk,
+            realm_pmks.ppsk
+        FROM permanent_users
+        LEFT JOIN realm_vlans ON realm_vlans.id = permanent_users.realm_vlan_id
+        INNER JOIN realm_pmks ON realm_pmks.ppsk = permanent_users.ppsk
+            AND realm_pmks.realm_ssid_id = ?
+        WHERE permanent_users.realm_id = ?
+          AND permanent_users.active = 1
+    });
+
+    # Used to return the "Default Key / Default VLAN" when there is no PPSK match.
+    # IMPORTANT: RadiusDesk stores PPSK defaults in dynamic_client_settings, not on dynamic_clients.
+    #
+    # Security: do NOT invent a default PPSK/VLAN when settings are missing.
+    # CI/ops should ensure defaults exist where intended, otherwise we reject.
+    $stmt_dynamic_defaults = $dbh->prepare(q{
+        SELECT dcs.name, dcs.value
+        FROM dynamic_client_settings dcs
+        INNER JOIN dynamic_clients dc ON dc.id = dcs.dynamic_client_id
+        WHERE dc.nasidentifier = ?
+          AND dc.type = 'private_psk'
+          AND dcs.name IN ('ppsk_default_key','ppsk_default_vlan')
     });
 
     $stmt_password  = $dbh->prepare(q{
@@ -309,15 +334,18 @@ sub ppsk {
     my $FR_EAPoL_Key_Msg='';
     my $FR_Calling_Station='';
 
-    #if(($RAD_REQUEST{'Attr-245.26.11344.1'})&&($RAD_REQUEST{'Attr-245.26.11344.2'})){    
-    if(($RAD_REQUEST{'FreeRADIUS-802.1X-Anonce'})&&($RAD_REQUEST{'FreeRADIUS-802.1X-EAPoL-Key-Msg'})){    
-	#$FR_Anonce           = $RAD_REQUEST{'Attr-245.26.11344.1'};
+    if(($RAD_REQUEST{'FreeRADIUS-802.1X-Anonce'})&&($RAD_REQUEST{'FreeRADIUS-802.1X-EAPoL-Key-Msg'})){
         $FR_Anonce           = $RAD_REQUEST{'FreeRADIUS-802.1X-Anonce'};
-	#$FR_EAPoL_Key_Msg    = $RAD_REQUEST{'Attr-245.26.11344.2'};
         $FR_EAPoL_Key_Msg    = $RAD_REQUEST{'FreeRADIUS-802.1X-EAPoL-Key-Msg'};
-	    $FR_Calling_Station  = $RAD_REQUEST{'Calling-Station-Id'};
-		$FR_Anonce              =~ s/^0x//i;
-		$FR_EAPoL_Key_Msg       =~ s/^0x//i;   
+        $FR_Calling_Station  = $RAD_REQUEST{'Calling-Station-Id'};
+        $FR_Anonce           =~ s/^0x//i;
+        $FR_EAPoL_Key_Msg    =~ s/^0x//i;
+    }elsif(($RAD_REQUEST{'Attr-245.26.11344.1'})&&($RAD_REQUEST{'Attr-245.26.11344.2'})){
+        $FR_Anonce           = $RAD_REQUEST{'Attr-245.26.11344.1'};
+        $FR_EAPoL_Key_Msg    = $RAD_REQUEST{'Attr-245.26.11344.2'};
+        $FR_Calling_Station  = $RAD_REQUEST{'Calling-Station-Id'};
+        $FR_Anonce           =~ s/^0x//i;
+        $FR_EAPoL_Key_Msg    =~ s/^0x//i;
     }else{
         $RAD_REPLY{'Reply-Message'} = "Required Request Attributes Missing";
         $return = RLM_MODULE_REJECT;
@@ -371,24 +399,85 @@ sub ppsk {
             if($ssid_id){
                 &radiusd::radlog("2", "Found Realm ID $realm_id and ssid_id $ssid_id. We can try to get the LIST OF PPSKs");
                 _ensure_dbh() or return RLM_MODULE_FAIL;
-                $stmt_pmk_list->execute($ssid_id,$realm_id); 
-                my $match_found = 0;            
+                $stmt_pmk_list->execute($ssid_id,$realm_id);
+
+                my $match_found = 0;
+                my $multi_match = 0;
+                my $matched_row;
+
                 while(my $row = $stmt_pmk_list->fetchrow_hashref()){
                     if(process_row($EAPOL1,$EAPOL2,$ssid,$row->{'ppsk'},$row)){
-                        #Formulate the reply
-                        formulate_reply($row,$realm_id);
+                        if($match_found){
+                            $multi_match = 1;
+                            last;
+                        }
                         $match_found = 1;
-                        last;
+                        $matched_row = $row;
                     }
                 }
                 $stmt_pmk_list->finish();
+
+                if($multi_match){
+                    &radiusd::radlog(RAD_LOG_ERROR, "PPSK multiple matches for SSID '$ssid' on NAS-Identifier '$RAD_REQUEST{'NAS-Identifier'}' (MAC $RAD_REQUEST{'Calling-Station-Id'})");
+                    $RAD_REPLY{'Reply-Message'} = "Multiple PPSK matches found";
+                    $return = RLM_MODULE_REJECT;
+                    return;
+                }
+
+                if($match_found == 1){
+                    # Exactly one PPSK match.
+                    formulate_reply($matched_row,$realm_id);
+                    return;
+                }
+
                 if($match_found == 0){
+                    # No PPSK match: fall back to the Dynamic Client "Default Key / Default VLAN"
+                    # (instead of hard-rejecting and preventing later fallback policies).
+                    if (_fallback_dynamic_client_defaults($RAD_REQUEST{'NAS-Identifier'})) {
+                        return;
+                    }
+
                     $RAD_REPLY{'Reply-Message'} = "No PPSK Match Found";
-                    $return = RLM_MODULE_REJECT;               
+                    $return = RLM_MODULE_REJECT;
                 }            
             }                     
         }        
     }
+}
+
+sub _fallback_dynamic_client_defaults {
+    my ($nasidentifier) = @_;
+    return 0 if (!defined $nasidentifier || $nasidentifier eq '');
+
+    _ensure_dbh() or return 0;
+
+    my ($default_key, $default_vlan);
+    $stmt_dynamic_defaults->execute($nasidentifier);
+    while (my $row = $stmt_dynamic_defaults->fetchrow_hashref()) {
+        if ($row->{'name'} && $row->{'name'} eq 'ppsk_default_key') {
+            $default_key = $row->{'value'};
+            next;
+        }
+        if ($row->{'name'} && $row->{'name'} eq 'ppsk_default_vlan') {
+            $default_vlan = $row->{'value'};
+            next;
+        }
+    }
+    $stmt_dynamic_defaults->finish();
+
+    # Only fall back if the dynamic client actually has a configured default key.
+    # Never invent a fallback PPSK/VLAN.
+    return 0 if (!defined $default_key || $default_key eq '');
+
+    $RAD_REPLY{'Tunnel-Password'}           = $default_key;
+    if (defined $default_vlan && $default_vlan ne '' && $default_vlan ne '0') {
+        $RAD_REPLY{'Tunnel-Type'}               = 'VLAN';
+        $RAD_REPLY{'Tunnel-Medium-Type'}        = 'IEEE-802';
+        $RAD_REPLY{'Tunnel-Private-Group-Id'}   = "$default_vlan";
+    }
+    $RAD_REPLY{'Reply-Message'}             = 'Fallback default PPSK applied';
+    $return = RLM_MODULE_UPDATED;
+    return 1;
 }
 
 # subs below are from the eapol mic matching code
@@ -439,7 +528,8 @@ sub process_row {
     my $MICCALC  = substr(unpack("H*",$MICRAW), 0, 32);
 
     if ($MICFOUND eq $MICCALC) {
-        &radiusd::radlog("2","PPSK Match found $PASS");
+        # Do not log passphrases.
+        &radiusd::radlog("2","PPSK Match found (SSID '$SSID')");
         $match_found = 1;
     }
     return $match_found;
@@ -513,5 +603,3 @@ sub formulate_reply{
 	    }
     }
 }
-
-
