@@ -159,36 +159,44 @@ RADIUSdesk_ppsk_defaults {
             if(!&reply:Tunnel-Password){
                 update control {
                     Rd-Ppsk-Vlan := "%{sql:SELECT IFNULL((SELECT dynamic_client_settings.value FROM dynamic_client_settings LEFT JOIN dynamic_clients ON dynamic_client_settings.dynamic_client_id=dynamic_clients.id WHERE dynamic_clients.nasidentifier ='%{request:NAS-Identifier}' AND dynamic_clients.type = 'private_psk' AND dynamic_client_settings.name = 'ppsk_default_vlan'),0)}"
-                    #This sets the default key to '12345678' if it does not find a default key
-                    Rd-Ppsk-Key := "%{sql:SELECT IFNULL((SELECT dynamic_client_settings.value FROM dynamic_client_settings LEFT JOIN dynamic_clients ON dynamic_client_settings.dynamic_client_id=dynamic_clients.id WHERE dynamic_clients.nasidentifier ='%{request:NAS-Identifier}' AND dynamic_clients.type = 'private_psk' AND dynamic_client_settings.name = 'ppsk_default_key'),'12345678')}"
-                    #Check if we need to record out MAC Address
+                    # Do NOT invent a hardcoded default key when ppsk_default_key is unconfigured.
+                    Rd-Ppsk-Key := "%{sql:SELECT IFNULL((SELECT dynamic_client_settings.value FROM dynamic_client_settings LEFT JOIN dynamic_clients ON dynamic_client_settings.dynamic_client_id=dynamic_clients.id WHERE dynamic_clients.nasidentifier ='%{request:NAS-Identifier}' AND dynamic_clients.type = 'private_psk' AND dynamic_client_settings.name = 'ppsk_default_key'),'')}"
+                    # Check if we need to record out MAC Address
                     Rd-Ppsk-Mac := "%{sql:SELECT IFNULL((SELECT dynamic_client_settings.value FROM dynamic_client_settings LEFT JOIN dynamic_clients ON dynamic_client_settings.dynamic_client_id=dynamic_clients.id WHERE dynamic_clients.nasidentifier ='%{request:NAS-Identifier}' AND dynamic_clients.type = 'private_psk' AND dynamic_client_settings.name = 'ppsk_record_mac'),0)}"
-                }                    
-                update reply {
-                    Tunnel-Password := "%{control:Rd-Ppsk-Key}"
-                }                    
-                if(&control:Rd-Ppsk-Vlan != 0){
-                    update reply {                
-                        Tunnel-Type := "VLAN"
-                        Tunnel-Medium-Type := "IEEE-802"
-                        Tunnel-Private-Group-ID := "%{control:Rd-Ppsk-Vlan}"
+                }
+                if(&control:Rd-Ppsk-Key != ''){
+                    if(&control:Rd-Ppsk-Vlan != 0){
+                        if("%{sql:SELECT COUNT(*) FROM realm_vlans rv INNER JOIN dynamic_client_realms dcr ON dcr.realm_id = rv.realm_id INNER JOIN dynamic_clients dc ON dc.id = dcr.dynamic_client_id WHERE dc.nasidentifier = '%{request:NAS-Identifier}' AND rv.vlan = '%{control:Rd-Ppsk-Vlan}'}" > 0){
+                            update reply {
+                                Reply-Message := "Default fallback VLAN cannot grant private VLAN access"
+                            }
+                            reject
+                        }
+                        update reply {                
+                            Tunnel-Type := "VLAN"
+                            Tunnel-Medium-Type := "IEEE-802"
+                            Tunnel-Private-Group-ID := "%{control:Rd-Ppsk-Vlan}"
+                        }
                     }
-                }
-                #See if we need to record the MAC
-                if(&control:Rd-Ppsk-Mac == 1){
-                    "%{sql:INSERT INTO client_macs (mac,created,modified) VALUES('%{toupper:%{request:Calling-Station-Id}}',NOW(),NOW()) ON DUPLICATE KEY UPDATE modified=NOW()}"
-                    update control {
-                        Rd-Ppsk-Mac-Id := "%{sql:SELECT client_macs.id FROM client_macs WHERE client_macs.mac ='%{toupper:%{request:Calling-Station-Id}}'}"
-                        Rd-Ppsk-Dyn-Id  := "%{sql:SELECT dynamic_clients.id FROM dynamic_clients WHERE nasidentifier ='%{request:NAS-Identifier}'}"
+                    update reply {
+                        Tunnel-Password := "%{control:Rd-Ppsk-Key}"
                     }
-                    "%{sql:INSERT INTO dynamic_client_macs (dynamic_client_id,client_mac_id,created,modified) VALUES('%{control:Rd-Ppsk-Dyn-Id}','%{control:Rd-Ppsk-Mac-Id}',NOW(),NOW()) ON DUPLICATE KEY UPDATE modified=NOW()}"
+                    #See if we need to record the MAC
+                    if(&control:Rd-Ppsk-Mac == 1){
+                        "%{sql:INSERT INTO client_macs (mac,created,modified) VALUES('%{toupper:%{request:Calling-Station-Id}}',NOW(),NOW()) ON DUPLICATE KEY UPDATE modified=NOW()}"
+                        update control {
+                            Rd-Ppsk-Mac-Id := "%{sql:SELECT client_macs.id FROM client_macs WHERE client_macs.mac ='%{toupper:%{request:Calling-Station-Id}}'}"
+                            Rd-Ppsk-Dyn-Id  := "%{sql:SELECT dynamic_clients.id FROM dynamic_clients WHERE nasidentifier ='%{request:NAS-Identifier}'}"
+                        }
+                        "%{sql:INSERT INTO dynamic_client_macs (dynamic_client_id,client_mac_id,created,modified) VALUES('%{control:Rd-Ppsk-Dyn-Id}','%{control:Rd-Ppsk-Mac-Id}',NOW(),NOW()) ON DUPLICATE KEY UPDATE modified=NOW()}"
+                    }
+                                    
+                    update control{
+                        Auth-Type := "Accept"
+                    }
+                    #return updated
+                    updated
                 }
-                                
-                update control{
-                    Auth-Type := "Accept"
-                }
-                #return updated
-                updated
             }
         }    
     }

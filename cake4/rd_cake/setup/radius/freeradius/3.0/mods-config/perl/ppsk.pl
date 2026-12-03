@@ -51,7 +51,9 @@ use vars qw(
     $stmt_realm_id 
     $stmt_ssid_id 
     $stmt_pmk_list
+    $stmt_pmk_disabled
     $stmt_dynamic_defaults
+    $stmt_private_vlan_check
     $stmt_password
 );
 
@@ -168,20 +170,54 @@ sub _prepare_statements {
             permanent_users.active,
             realm_vlans.vlan,
             realm_pmks.pmk,
-            realm_pmks.ppsk
+            realm_pmks.ppsk,
+            mdu_credentials.id AS mdu_credential_id
         FROM permanent_users
         LEFT JOIN realm_vlans ON realm_vlans.id = permanent_users.realm_vlan_id
         INNER JOIN realm_pmks ON realm_pmks.ppsk = permanent_users.ppsk
             AND realm_pmks.realm_ssid_id = ?
+        LEFT JOIN mdu_credentials ON mdu_credentials.permanent_user_id = permanent_users.id
+        LEFT JOIN mdu_occupancy_fences ON mdu_occupancy_fences.occupancy_id = mdu_credentials.occupancy_id
         WHERE permanent_users.realm_id = ?
           AND permanent_users.active = 1
+          AND (
+              mdu_credentials.id IS NULL
+              OR (
+                  mdu_credentials.status = 'ACTIVE'
+                  AND mdu_occupancy_fences.authorization_state = 'AUTHORIZED'
+              )
+          )
+    });
+
+    $stmt_pmk_disabled = $dbh->prepare(q{
+        SELECT
+            permanent_users.id,
+            permanent_users.username,
+            realm_pmks.pmk,
+            realm_pmks.ppsk
+        FROM permanent_users
+        INNER JOIN realm_pmks ON realm_pmks.ppsk = permanent_users.ppsk
+            AND realm_pmks.realm_ssid_id = ?
+        LEFT JOIN mdu_credentials ON mdu_credentials.permanent_user_id = permanent_users.id
+        LEFT JOIN mdu_occupancy_fences ON mdu_occupancy_fences.occupancy_id = mdu_credentials.occupancy_id
+        WHERE permanent_users.realm_id = ?
+          AND (
+              permanent_users.active = 0
+              OR (
+                  mdu_credentials.id IS NOT NULL
+                  AND (
+                      mdu_credentials.status != 'ACTIVE'
+                      OR mdu_occupancy_fences.authorization_state != 'AUTHORIZED'
+                  )
+              )
+          )
     });
 
     # Used to return the "Default Key / Default VLAN" when there is no PPSK match.
     # IMPORTANT: RadiusDesk stores PPSK defaults in dynamic_client_settings, not on dynamic_clients.
     #
-    # Security: do NOT invent a default PPSK/VLAN when settings are missing.
-    # CI/ops should ensure defaults exist where intended, otherwise we reject.
+    # Security: do NOT invent a default PPSK/VLAN when settings are missing,
+    # never fall back to a private apartment VLAN, and verify EAPOL MIC against the default key.
     $stmt_dynamic_defaults = $dbh->prepare(q{
         SELECT dcs.name, dcs.value
         FROM dynamic_client_settings dcs
@@ -189,6 +225,15 @@ sub _prepare_statements {
         WHERE dc.nasidentifier = ?
           AND dc.type = 'private_psk'
           AND dcs.name IN ('ppsk_default_key','ppsk_default_vlan')
+    });
+
+    $stmt_private_vlan_check = $dbh->prepare(q{
+        SELECT COUNT(*) AS cnt
+        FROM realm_vlans rv
+        INNER JOIN dynamic_client_realms dcr ON dcr.realm_id = rv.realm_id
+        INNER JOIN dynamic_clients dc ON dc.id = dcr.dynamic_client_id
+        WHERE dc.nasidentifier = ?
+          AND rv.vlan = ?
     });
 
     $stmt_password  = $dbh->prepare(q{
@@ -431,9 +476,26 @@ sub ppsk {
                 }
 
                 if($match_found == 0){
+                    # Reject disabled/revoked PPSK matches before ever considering default fallback.
+                    $stmt_pmk_disabled->execute($ssid_id,$realm_id);
+                    my $disabled_match = 0;
+                    while(my $row = $stmt_pmk_disabled->fetchrow_hashref()){
+                        if(process_row($EAPOL1,$EAPOL2,$ssid,$row->{'ppsk'},$row)){
+                            $disabled_match = 1;
+                            last;
+                        }
+                    }
+                    $stmt_pmk_disabled->finish();
+
+                    if($disabled_match){
+                        $RAD_REPLY{'Reply-Message'} = "Credential disabled or revoked";
+                        $return = RLM_MODULE_REJECT;
+                        return;
+                    }
+
                     # No PPSK match: fall back to the Dynamic Client "Default Key / Default VLAN"
-                    # (instead of hard-rejecting and preventing later fallback policies).
-                    if (_fallback_dynamic_client_defaults($RAD_REQUEST{'NAS-Identifier'})) {
+                    # only if MIC matches default_key and default_vlan is not a private apartment VLAN.
+                    if (_fallback_dynamic_client_defaults($RAD_REQUEST{'NAS-Identifier'}, $ssid, $EAPOL1, $EAPOL2)) {
                         return;
                     }
 
@@ -445,8 +507,25 @@ sub ppsk {
     }
 }
 
+sub _pbkdf2_sha1 {
+    my ($password, $salt, $iterations, $key_length) = @_;
+    my $hlen = 20;
+    my $blocks = int(($key_length + $hlen - 1) / $hlen);
+    my $output = '';
+    for my $block (1 .. $blocks) {
+        my $u = hmac_sha1($salt . pack('N', $block), $password);
+        my $t = $u;
+        for (2 .. $iterations) {
+            $u = hmac_sha1($u, $password);
+            $t ^= $u;
+        }
+        $output .= $t;
+    }
+    return substr($output, 0, $key_length);
+}
+
 sub _fallback_dynamic_client_defaults {
-    my ($nasidentifier) = @_;
+    my ($nasidentifier, $ssid, $EAPOL1, $EAPOL2) = @_;
     return 0 if (!defined $nasidentifier || $nasidentifier eq '');
 
     _ensure_dbh() or return 0;
@@ -468,6 +547,25 @@ sub _fallback_dynamic_client_defaults {
     # Only fall back if the dynamic client actually has a configured default key.
     # Never invent a fallback PPSK/VLAN.
     return 0 if (!defined $default_key || $default_key eq '');
+
+    # Verify the client's EAPOL MIC actually matches the default fallback key.
+    if (defined $ssid && $ssid ne '' && defined $EAPOL1 && defined $EAPOL2) {
+        my $default_pmk_hex = unpack('H*', _pbkdf2_sha1($default_key, $ssid, 4096, 32));
+        if (!process_row($EAPOL1, $EAPOL2, $ssid, $default_key, { 'pmk' => $default_pmk_hex })) {
+            return 0;
+        }
+    }
+
+    # Never allow default/shared fallback to grant access to any private apartment VLAN.
+    if (defined $default_vlan && $default_vlan ne '' && $default_vlan ne '0') {
+        $stmt_private_vlan_check->execute($nasidentifier, $default_vlan);
+        my $priv_row = $stmt_private_vlan_check->fetchrow_hashref();
+        $stmt_private_vlan_check->finish();
+        if ($priv_row && $priv_row->{'cnt'} && $priv_row->{'cnt'} > 0) {
+            &radiusd::radlog(RAD_LOG_ERROR, "Blocked fallback default VLAN '$default_vlan' on '$nasidentifier' because it matches a private realm_vlans VLAN");
+            return 0;
+        }
+    }
 
     $RAD_REPLY{'Tunnel-Password'}           = $default_key;
     if (defined $default_vlan && $default_vlan ne '' && $default_vlan ne '0') {
@@ -589,6 +687,12 @@ sub formulate_reply{
         return;   
     }
     
+    if(defined $row->{'mdu_credential_id'} && (!$row->{'vlan'} || $row->{'vlan'} <= 0)){
+        $RAD_REPLY{'Reply-Message'} = "Missing authorized VLAN for MDU credential";
+        $return = RLM_MODULE_REJECT;
+        return;
+    }
+
     $RAD_REPLY{'Tunnel-Medium-Type'} = "IEEE-802";
     $RAD_REPLY{'Tunnel-Password'} = $row->{'ppsk'};
 

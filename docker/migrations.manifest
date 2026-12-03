@@ -55,6 +55,7 @@ required|core|0|required/8.110_add_mac_address_field.sql|permanent_user_mac
 required|core|0|required/8.111_add_topup_enhancements.sql|topup_enhancements
 required|core|0|required/8.112_add_import_failures.sql|import_failures
 required|core|0|required/8.113_add_columns_to_hardware.sql|hardware_lans
+required|core|0|required/8.114_add_mdu_ppsk_lifecycle.sql|mdu_ppsk_lifecycle
 optional|client_id_columns|0|optional/2.001_add_client_id_columns.sql|client_id_columns
 sharding|sharding|0|sharding/9.001_add_group_id_for_sharding.sql|sharding_columns
 sharding|sharding|0|sharding/9.002_adjust_radacct_triggers.sql|sharding_triggers

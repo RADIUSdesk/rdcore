@@ -46,6 +46,10 @@ server {
         add_header Cache-Control public;
     }
     
+    location /api/v1/ppsk {
+        rewrite ^/api/v1/ppsk(.*)$ /cake4/rd_cake/api/v1/ppsk$1 last;
+    }
+
     location /cake3/rd_cake {
         rewrite ^/cake3/rd_cake(.+)$ /cake3/rd_cake/webroot$1 break;
         try_files $uri $uri/ /cake3/rd_cake/index.php$is_args$args;

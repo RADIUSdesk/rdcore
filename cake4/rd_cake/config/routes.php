@@ -76,6 +76,24 @@ return static function (RouteBuilder $routes) {
         $builder->fallbacks();
     });
 
+    $routes->scope('/api/v1/ppsk', ['prefix' => 'Api/V1'], function (RouteBuilder $builder) {
+        $builder->post('/ensure-active', ['controller' => 'Ppsk', 'action' => 'ensureActive'])
+            ->setMethods(['POST']);
+        $builder->post('/replace', ['controller' => 'Ppsk', 'action' => 'replace'])
+            ->setMethods(['POST']);
+        $builder->post('/revoke', ['controller' => 'Ppsk', 'action' => 'revoke'])
+            ->setMethods(['POST']);
+        $builder->get('/operations/{operationId}', ['controller' => 'Ppsk', 'action' => 'operationStatus'])
+            ->setPass(['operationId'])
+            ->setMethods(['GET']);
+        $builder->post('/revocations/{operationId}/retry', ['controller' => 'Ppsk', 'action' => 'retryRevocation'])
+            ->setPass(['operationId'])
+            ->setMethods(['POST']);
+        $builder->get('/credentials/{credentialRef}/secret', ['controller' => 'Ppsk', 'action' => 'credentialSecret'])
+            ->setPass(['credentialRef'])
+            ->setMethods(['GET']);
+    });
+
     /*
      * If you need a different set of middleware or none at all,
      * open new scope and define routes there.

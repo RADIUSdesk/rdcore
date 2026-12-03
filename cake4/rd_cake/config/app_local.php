@@ -51,6 +51,7 @@ return [
             ////'encoding' => 'utf8mb4',
          	'encoding'      => 'utf8',
             'timezone'      => 'UTC',
+            'quoteIdentifiers' => true,
             'cacheMetadata' => true,
             'log'	        => false,
             'url'           => env('DATABASE_URL', null),

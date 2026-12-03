@@ -31,4 +31,7 @@
 #to_date -> expired/active admin_state sync
 */15 * * * * www-data cd /var/www/rdcore/cake4/rd_cake && bin/cake permanent-users:sync-expiration >> /dev/null 2>&1
 
+#MDU asynchronous Wi-Fi revocation worker sweep
+* * * * * www-data cd /var/www/html/cake4/rd_cake && bin/cake mdu:revocation-worker --once >> /dev/null 2>&1
+
 

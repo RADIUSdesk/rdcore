@@ -91,6 +91,10 @@ if (file_exists(CONFIG . 'app_local.php')) {
     Configure::load('app_local', 'default');
 }
 
+if (file_exists(CONFIG . 'Mdu.php')) {
+    Configure::load('Mdu', 'default');
+}
+
 /*
  * When debug = true the metadata cache should only last
  * for a short time.
